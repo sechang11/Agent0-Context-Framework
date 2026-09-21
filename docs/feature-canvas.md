@@ -187,6 +187,31 @@ Toggle a kind off in the canvas header to hide that layer.
 
 ---
 
+## The specs page (`/specs`)
+
+`canvas-server.cjs` serves two pages, not one:
+
+| Path | What it is |
+|---|---|
+| `/` | the canvas — the map |
+| `/specs` | the spec editor — the same panel the in-app Scaffold uses, as its own page |
+
+`/specs` exists for projects with **no HTML surface to inject into** — a PyQt or Tk desktop app, a CLI, an API-only service. Put it on a second monitor beside the app and you get the same simultaneity the in-app Scaffold gives a web app: one window over instead of one drawer over. It serves `scaffold.js` unchanged; only the host differs.
+
+Browse every node grouped by room, open one, read its **Invariants** and **Flair**, and edit both as one Markdown document in the syntax-highlighted editor. Saving writes straight into `requirements.md` `## Constraints` and `design.md` `## Flair`, and queues a `spec-edited` request so `/standup` surfaces the change next session.
+
+**Writes are off by default.** The data route reports `editable: false` and every write returns 403 unless you start with `CANVAS_EDIT=1` — so putting the canvas online never makes your specs editable by whoever has the password. Turn it on locally:
+
+```
+CANVAS_PASSWORD=secret CANVAS_EDIT=1 node canvas-server.cjs
+```
+
+If the tree lives in a subfolder while the specs are at the repo root (e.g. `CANVAS_ROOT=./canvas`), point `CANVAS_REPO` at the repo root so the editor can find `.github/specs/`.
+
+A node that was `/cover`-ed has a `verification.md` but often no `requirements.md` — saving invariants creates one, with a proper `# Requirements: {node}` heading. Neighbouring sections are never touched; only the one owned section is rewritten.
+
+Web apps should still prefer the in-app Scaffold (`/install-scaffold`): it knows which route you're on and shows that node without being asked. `/specs` can't — you pick the node yourself. That's the whole difference.
+
 ## Why it stays in sync
 
 `/feature-tree` already runs automatically at the end of `/spec`, `/cover`, and `/verify`. Since

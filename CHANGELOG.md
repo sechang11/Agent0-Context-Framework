@@ -7,6 +7,14 @@ This file is **derived from `MANIFEST.json`** — the `changelog` array there is
 Versions are dated (`YYYY-MM-DD`). Multiple releases on the same day get a letter suffix (`2026-05-15a`, `2026-05-15b`).
 
 
+## 2026-09-21
+
+- **`canvas-server.cjs` now serves two pages**: `/` the canvas (the map) and **`/specs`** the spec editor — the same panel the in-app Scaffold uses, served as its own page. It exists for projects with **no HTML surface to inject into**: a PyQt or Tk desktop app, a CLI, an API-only service. Put it on a second monitor beside the app and you get the same simultaneity the in-app Scaffold gives a web app — one window over instead of one drawer over.
+- **`scaffold.js` gained a standalone mode** (set by the shell page, not a separate build): no pill, no close button, the panel becomes a centred 1000px column filling the page, the default tab is *All specs*, and the first tab takes the picked node's name. There's no route to match, so you choose the node by hand — which is exactly what lets it work off the web. Otherwise the file is byte-identical between the two hosts: **one implementation of the editor, two delivery modes.**
+- **Writes are off by default.** `/__scaffold/data` reports `editable:false` and every write returns 403 unless the server starts with `CANVAS_EDIT=1` — so putting the canvas online never makes your specs editable by whoever has the password. New `CANVAS_REPO` points at the repo root holding `.github/specs/` when the tree lives in a subfolder (e.g. `CANVAS_ROOT=./canvas`).
+- Saving from `/specs` writes `requirements.md ## Constraints` and `design.md ## Flair` in one call and queues a `spec-edited` request for `/standup`. A `/cover`-ed node often has `verification.md` but no `requirements.md` — saving now creates it with a proper `# Requirements: {node}` heading. Verified end-to-end against ScreenHUD's real 6-node tree: auth 401s, read-only 403s on write, traversal 404s, and the edit round-trip lands on disk with `verification.md` byte-identical afterwards.
+
+
 ## 2026-09-03
 
 - **New command `/grill`** — interrogate an idea **before** it becomes a spec. One question at a time, each carrying a **recommended answer** and a line on why it matters, walking the decision tree (scope → the cheaper alternative → the seam → invariants → data & contracts → failure modes → verification → sequencing) until every branch is resolved. The recommended answer is the load-bearing detail: it lets you say "yes, next" to what you don't care about and spend attention on what you do — which is what makes a thirty-question session survivable.

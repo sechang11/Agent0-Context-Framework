@@ -19,10 +19,17 @@
   const BASE = "/__scaffold";
   const LS_OPEN = "a0scaffold.open", LS_TAB = "a0scaffold.tab", LS_FS = "a0scaffold.fs";
 
+  /* STANDALONE mode: the same panel served as its own page (canvas-server's /specs)
+     instead of injected over a host app. There's no route to match, so the node is
+     always picked by hand — which is what makes this work for desktop, CLI and
+     API-only projects that have no HTML surface to inject into. */
+  const STANDALONE = !!window.__AGENT0_SCAFFOLD_STANDALONE;
+
   const S = {
     data: null, err: null,
-    open: localStorage.getItem(LS_OPEN) === "1",
-    tab: localStorage.getItem(LS_TAB) || "page",
+    open: STANDALONE || localStorage.getItem(LS_OPEN) === "1",
+    tab: STANDALONE ? (localStorage.getItem(LS_TAB) === "req" ? "req" : "all")
+                    : (localStorage.getItem(LS_TAB) || "page"),
     nodeId: null,           // manual node selection (null = follow the route)
     editing: false, doc: "", dirty: false,
     fs: +localStorage.getItem(LS_FS) || 12.5,
@@ -173,7 +180,9 @@
     }
     return bs >= 30 ? best : null;
   }
-  const cur = () => (S.nodeId && byId()[S.nodeId]) || matchNode(location.pathname);
+  const cur = () => STANDALONE
+    ? (S.nodeId ? byId()[S.nodeId] : null)          // no host route to match against
+    : ((S.nodeId && byId()[S.nodeId]) || matchNode(location.pathname));
 
   /* ---------------- server ---------------- */
   async function jf(path, opts) {
@@ -258,6 +267,12 @@
         background: var(--bg); border-left: 1px solid var(--border); display: flex; flex-direction: column;
         box-shadow: -12px 0 40px rgba(0,0,0,.5); animation: slidein .18s ease-out; }
       .drawer.wide { width: min(760px, 98vw); }
+      /* standalone: the panel IS the page — centred column, no overlay chrome */
+      .drawer.solo { position: static; width: 100%; max-width: 1000px; margin: 0 auto; height: 100vh;
+        border-left: 1px solid var(--border); border-right: 1px solid var(--border);
+        box-shadow: none; animation: none; }
+      .drawer.solo .body { padding: 18px 22px 28px; }
+      .drawer.solo.wide { max-width: 1000px; }
       @keyframes slidein { from { transform: translateX(30px); opacity: 0; } to { transform: none; opacity: 1; } }
       .hd { display: flex; align-items: center; gap: 8px; padding: 11px 14px; border-bottom: 1px solid var(--border);
         background: var(--panel); }
@@ -459,6 +474,9 @@
   function pageTab() {
     const n = cur();
     if (!n) {
+      if (STANDALONE) return `<div class="empty-tab">No spec picked yet.<br><br>
+        Choose one from <span class="link" data-act="tab" data-tab="all">All specs</span> —
+        ${nodes().length} nodes, grouped by room.</div>`;
       return `<div class="empty-tab">No node matches <b>${esc(location.pathname)}</b> yet.<br><br>
         Pick one from <span class="link" data-act="tab" data-tab="all">All specs</span>, map it permanently in
         <span class="mono">.github/scaffolding/routes.json</span>, or ask Claude to chart it:</div>
@@ -470,8 +488,9 @@
     const auto = !S.nodeId;
     return `
       <div style="display:flex;align-items:center;margin-bottom:8px;font-size:11px;color:var(--dim)">
-        ${auto ? "matched to this route" : "picked manually"}
-        <span class="link" style="margin-left:auto" data-act="tab" data-tab="all">change ›</span>
+        ${STANDALONE ? esc(n.id) : (auto ? "matched to this route" : "picked manually")}
+        <span class="link" style="margin-left:auto" data-act="tab" data-tab="all">${
+          STANDALONE ? "all specs ›" : "change ›"}</span>
       </div>
       ${nodeCard(n)}
       <div class="acts">
@@ -545,17 +564,22 @@
     } else {
       body = S.tab === "all" ? allTab() : S.tab === "req" ? reqTab() : pageTab();
     }
-    return `<div class="drawer${S.editing ? " wide" : ""}">
-      <div class="hd"><span>⌂</span><span class="ttl">Scaffold</span>
-        <span class="route mono" title="${esc(location.pathname)}">${esc(location.pathname)}</span>
-        <span class="x" data-act="toggle" title="Close (Esc)">✕</span></div>
+    const n = cur();
+    const proj = (tree().project || (tree().framework && tree().framework.project) || "").trim();
+    return `<div class="drawer${S.editing ? " wide" : ""}${STANDALONE ? " solo" : ""}">
+      <div class="hd"><span>⌂</span><span class="ttl">${STANDALONE ? "Specs" : "Scaffold"}</span>
+        ${STANDALONE
+          ? `<span class="route mono" title="every spec in this project">${esc(proj || "")}${proj ? " · " : ""}${nodes().length} nodes</span>`
+          : `<span class="route mono" title="${esc(location.pathname)}">${esc(location.pathname)}</span>
+             <span class="x" data-act="toggle" title="Close (Esc)">✕</span>`}</div>
       <div class="tabs">
-        <div class="tab ${S.tab === "page" ? "on" : ""}" data-act="tab" data-tab="page">This page</div>
+        <div class="tab ${S.tab === "page" ? "on" : ""}" data-act="tab" data-tab="page">${
+          STANDALONE ? (n ? esc(n.title) : "Spec") : "This page"}</div>
         <div class="tab ${S.tab === "all" ? "on" : ""}" data-act="tab" data-tab="all">All specs</div>
         <div class="tab ${S.tab === "req" ? "on" : ""}" data-act="tab" data-tab="req">Requests${rs.length ? " · " + rs.length : ""}</div>
       </div>
       <div class="body">${body}</div>
-      <div class="ft">🏗 scaffolding · dev-only · no AI calls · data: FEATURE_TREE.json${editable() ? "" : " · read-only"}</div>
+      <div class="ft">🏗 ${STANDALONE ? "specs" : "scaffolding"} · no AI calls · data: FEATURE_TREE.json${editable() ? "" : " · read-only"}</div>
     </div>`;
   }
 
@@ -578,7 +602,7 @@
 
   function render() {
     if (!root) return;
-    root.innerHTML = `<div class="wrap">${css()}${S.open ? drawer() : ""}${pill()}
+    root.innerHTML = `<div class="wrap">${css()}${S.open ? drawer() : ""}${STANDALONE ? "" : pill()}
       ${S.toast ? `<div class="toast ${S.toastBad ? "bad" : ""}">${esc(S.toast)}</div>` : ""}</div>`;
     if (S.open && S.editing) {
       const ta = root.querySelector("#md");
@@ -624,6 +648,7 @@
     const act = el.dataset.act;
     S.qFocus = false;
     if (act === "toggle") {
+      if (STANDALONE) return;                     // the panel IS the page; nothing to close to
       if (S.editing && !leaveEdit()) return;
       S.open = !S.open; persist(); render();
     }
@@ -708,7 +733,12 @@
       if (el && el.id === "md") sync();
     }, true);
     window.addEventListener("keydown", e => {
-      if (e.key === "Escape" && S.open) { if (S.editing && !leaveEdit()) return; S.open = false; persist(); render(); }
+      if (e.key === "Escape" && S.open && !STANDALONE) {
+        if (S.editing && !leaveEdit()) return;
+        S.open = false; persist(); render();
+      } else if (e.key === "Escape" && STANDALONE && S.editing) {
+        if (leaveEdit()) render();                // Esc backs out of the editor, not the page
+      }
       const mod = e.metaKey || e.ctrlKey;
       if (mod && e.key === "s" && S.open && S.editing) { e.preventDefault(); saveDoc(); }
     });

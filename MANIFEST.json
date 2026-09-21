@@ -1,6 +1,6 @@
 {
   "name": "Agent0-Context-Framework",
-  "version": "2026-09-03",
+  "version": "2026-09-21",
   "repo": "sechang11/Agent0-Context-Framework",
   "branch": "main",
   "raw_base": "https://raw.githubusercontent.com/sechang11/Agent0-Context-Framework/main/",
@@ -124,6 +124,15 @@
   ],
 
   "changelog": [
+    {
+      "version": "2026-09-21",
+      "notes": [
+        "**canvas-server now serves two pages**: `/` the canvas (the map) and **`/specs`** the spec editor — the same panel the in-app Scaffold uses, served as its own page. It exists for projects with NO HTML surface to inject into: a PyQt or Tk desktop app, a CLI, an API-only service. Put it on a second monitor beside the app and you get the same simultaneity the in-app Scaffold gives a web app — one window over instead of one drawer over.",
+        "`scaffold.js` gained a STANDALONE mode (set by the shell page, not a separate build): no pill, no close button, panel becomes a centred 1000px column filling the page, default tab is All specs, and the first tab takes the picked node's name. There is no route to match against, so the node is always chosen by hand — which is exactly what makes it work off the web. The file is otherwise byte-identical between the two hosts; one implementation of the editor, two delivery modes.",
+        "**Writes are OFF by default.** `/__scaffold/data` reports `editable:false` and every write returns 403 unless the server is started with `CANVAS_EDIT=1` — so deploying the canvas online never makes your specs editable by whoever holds the password. New `CANVAS_REPO` points at the repo root holding `.github/specs/` when the tree lives in a subfolder (e.g. `CANVAS_ROOT=./canvas`).",
+        "Saving from `/specs` writes `requirements.md` `## Constraints` and `design.md` `## Flair` in one call and queues a `spec-edited` request for `/standup`. Bounded exactly as the scaffolding skill requires — only the owned section is rewritten, neighbours untouched. A `/cover`-ed node often has verification.md but no requirements.md; saving now creates it with a proper `# Requirements: {node}` heading instead of a bare filename. Verified end-to-end against ScreenHUD's real 6-node tree: auth 401s, read-only 403s on write, path traversal 404s, and the full edit round-trip lands on disk with verification.md byte-identical afterwards."
+      ]
+    },
     {
       "version": "2026-09-03",
       "notes": [
