@@ -187,6 +187,16 @@ The **Scaffold** puts a "⌂ Scaffold" pill on every page of your running app (d
 
 Buttons like **Cover this page** never call an AI. They queue a request in `.github/scaffolding/requests.json`, and the next `/standup` puts it in front of Claude. Browse everything at once in the **All specs** tab. When you're done building, tear it down — scaffolding is temporary by design; the building (your specs) remains.
 
+### "I want to see what every thread is working on"
+
+```
+node canvas-server.cjs        # then open /specs — the board is the first thing you see
+```
+
+The **board** shows every feature as a collapsible row: open it for its sections, open those for its items in Backlog / In progress / Done. It reads each spec's `tasks.md` live. Above the features sits one card per **job** — a job is the numbered plan one Claude thread is carrying out — so with several threads running you can see what each is on, how far along it is, and which items it holds (`J2·3` is job 2, step 3). Items marked in progress that no job claims are flagged: those are the stale ones.
+
+Each thread also ends every reply with its job's status — what changed this turn, then the numbered plan — so you can follow a thread from the conversation, and every thread from the board. The rules threads follow are in `.github/instructions/jobs.instructions.md`; `/standup` opens with the same jobs, in the terminal.
+
 ### "I want to pick a visual style"
 
 ```

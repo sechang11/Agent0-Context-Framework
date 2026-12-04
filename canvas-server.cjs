@@ -4,8 +4,9 @@
  *
  * A self-contained way to put the feature canvas ONLINE for any project, behind a password,
  * without touching the app itself. Zero dependencies (Node built-ins only), so it runs on any
- * Node host — Railway, Render, Fly, a VPS — or locally. It serves ONLY two files (canvas.html
- * and FEATURE_TREE.json) from an allowlist; it never exposes app source, specs, or secrets.
+ * Node host — Railway, Render, Fly, a VPS — or locally. It serves only what's on an allowlist:
+ * the canvas, the specs page, FEATURE_TREE.json, and — read-only, when the repo is present —
+ * each spec's tasks.md and the job files in .github/jobs/. It never exposes app source or secrets.
  *
  * Think of it as a plugin: drop these three files together (canvas-server.cjs + canvas.html +
  * the project's FEATURE_TREE.json), set a password, and deploy — the app stays untouched.
@@ -25,11 +26,12 @@
  *   CANVAS_USER      Basic-auth username. Default: "admin".
  *   PORT             Listen port. Default: 8080. (Railway / Render / Fly set this for you.)
  *   CANVAS_ROOT      Directory holding canvas.html + FEATURE_TREE.json. Default: process.cwd().
- *   CANVAS_EDIT      Set to "1" to allow WRITES from /specs (editing invariants and flair, and
- *                    queueing requests). DEFAULT OFF — a deployed canvas stays read-only, so
+ *   CANVAS_EDIT      Set to "1" to allow WRITES from /specs (editing invariants and flair,
+ *                    moving cards on the board, and queueing requests). DEFAULT OFF — a deployed canvas stays read-only, so
  *                    putting this online never makes your specs editable by whoever has the
  *                    password. Turn it on for local use only.
- *   CANVAS_REPO      Repo root holding .github/specs/ — only used when CANVAS_EDIT=1.
+ *   CANVAS_REPO      Repo root holding .github/specs/ and .github/jobs/ — the board reads
+ *                    tasks and jobs from here, and edits write here.
  *                    Default: CANVAS_ROOT. Set it when the tree lives in a subfolder
  *                    (e.g. CANVAS_ROOT=./canvas but the specs are one level up).
  *
@@ -81,7 +83,9 @@ const SPECS_SHELL = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <script>window.__AGENT0_SCAFFOLD_STANDALONE=1;</script>
 <script src="/scaffold.js" defer></script></body></html>`;
 
-const okId = s => /^[a-z0-9-]+$/.test(String(s || ''));
+// Spec and job ids: letters, digits, '-' and '_' only. No '/', '\' or '.', so an id can
+// never climb out of the directory it names.
+const okId = s => /^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(String(s || ''));
 const readJSON = (p, fb) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return fb; } };
 
 /* Bounded write: replace only the body between `## {name}` and the next `## `.
@@ -120,6 +124,42 @@ function scaffoldRoute(req, res, urlPath, send) {
       editable: EDIT,
     }));
   }
+  // The board reads every spec's tasks.md RAW. scaffold.js owns the grammar, exactly as it
+  // does for invariants, so the server never interprets Markdown. One level only —
+  // .github/specs/<id>/tasks.md — never recursive, so worktrees and copies can't leak in.
+  if (urlPath === '/__scaffold/tasks' && req.method === 'GET') {
+    const dir = path.join(REPO, '.github', 'specs');
+    let names;
+    try { names = fs.readdirSync(dir); }
+    catch { return send(404, JSON.stringify({ error: 'no .github/specs here — the board falls back to FEATURE_TREE.json' })); }
+    const files = {};
+    for (const name of names) {
+      if (name.startsWith('_') || !okId(name)) continue;
+      try {
+        const f = path.join(dir, name, 'tasks.md'), st = fs.statSync(f);
+        if (st.isFile() && st.size <= 2097152) files[name] = fs.readFileSync(f, 'utf8');   // 2 MB: far past any real task list
+      } catch { /* no tasks.md */ }
+    }
+    return send(200, JSON.stringify({ files }));
+  }
+  // Jobs: one file per job in .github/jobs/, each written only by the thread that owns it.
+  // Read-only here — the board shows jobs, it never edits them. A missing folder just
+  // means nobody has started a job yet.
+  if (urlPath === '/__scaffold/jobs' && req.method === 'GET') {
+    const dir = path.join(REPO, '.github', 'jobs');
+    let names;
+    try { names = fs.readdirSync(dir); } catch { return send(200, '{"jobs":{}}'); }
+    const jobs = {};
+    for (const name of names) {
+      const m = /^([A-Za-z0-9][A-Za-z0-9_-]{0,99})\.md$/.exec(name);
+      if (!m || m[1].toLowerCase() === 'readme') continue;
+      try {
+        const f = path.join(dir, name), st = fs.statSync(f);
+        if (st.isFile() && st.size <= 262144) jobs[m[1]] = { md: fs.readFileSync(f, 'utf8'), mtime: st.mtimeMs };
+      } catch { /* unreadable: skip */ }
+    }
+    return send(200, JSON.stringify({ jobs }));
+  }
   if (req.method !== 'POST') return send(404, '{"error":"not found"}');
   if (!EDIT) return send(403, '{"error":"read-only — start with CANVAS_EDIT=1 to enable editing"}');
   let raw = '';
@@ -146,6 +186,39 @@ function scaffoldRoute(req, res, urlPath, send) {
         queueAdd({ action: 'note', node: b.node, route: '',
                    note: Object.keys(secs).map(k => '[' + k + '] ' + secs[k].join(' | ')).join('  ') });
         return send(200, '{"ok":true,"mode":"queued"}');
+      }
+      if (urlPath === '/__scaffold/task') {
+        // Move one card: flip the single character between a checkbox's brackets.
+        // The client names the line AND sends its exact current text; if the file has
+        // moved on since the board read it, nothing is written (409) and the board
+        // re-reads. The file is handled as bytes, so exactly ONE byte changes — CRLF
+        // endings, em-dashes and every other byte stay as they were.
+        if (!okId(b.node)) return send(400, '{"error":"bad node"}');
+        const to = String(b.to);
+        if (to !== ' ' && to !== '~' && to !== 'x') return send(400, JSON.stringify({ error: 'to must be " ", "~" or "x"' }));
+        const line = Number(b.line);
+        if (!Number.isInteger(line) || line < 1) return send(400, '{"error":"bad line"}');
+        const f = path.join(REPO, '.github', 'specs', b.node, 'tasks.md');
+        let buf;
+        try { buf = fs.readFileSync(f); } catch { return send(404, '{"error":"no tasks.md for that spec"}'); }
+        const raw = buf.toString('latin1');            // one char per byte: indices are byte offsets
+        let start = 0;
+        for (let k = 1; k < line; k++) {
+          const j = raw.indexOf('\n', start);
+          if (j < 0) return send(409, '{"error":"that line no longer exists"}');
+          start = j + 1;
+        }
+        let end = raw.indexOf('\n', start);
+        if (end < 0) end = raw.length;
+        let bytes = raw.slice(start, end);
+        if (bytes.endsWith('\r')) bytes = bytes.slice(0, -1);
+        const text = Buffer.from(bytes, 'latin1').toString('utf8');
+        if (text !== String(b.expect)) return send(409, JSON.stringify({ error: 'line changed since the board read it', current: text }));
+        const m = /^(\s*(?:[-*+]|\d+[.)])\s+\[)[ xX~]\]/.exec(bytes);
+        if (!m) return send(409, '{"error":"that line is not a checkbox"}');
+        buf[start + m[1].length] = to.charCodeAt(0);
+        fs.writeFileSync(f, buf);
+        return send(200, '{"ok":true}');
       }
       if (urlPath === '/__scaffold/request') {
         let q;

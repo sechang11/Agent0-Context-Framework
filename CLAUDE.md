@@ -6,6 +6,7 @@ This project uses a dual-tool context framework. The **canonical context** lives
 
 1. `.github/copilot-instructions.md` — project overview, components, hard rules. Read it now.
 2. `.github/AGENTS.md` — agent routing manifest. Read it when picking an agent.
+3. `.github/instructions/jobs.instructions.md` — how each conversation tracks its work as a job on the task board, and the job status that ends every reply. Read it now.
 
 ## Hard rules (also in copilot-instructions.md — restated for safety)
 

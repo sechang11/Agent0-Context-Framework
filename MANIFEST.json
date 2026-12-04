@@ -1,6 +1,6 @@
 {
   "name": "Agent0-Context-Framework",
-  "version": "2026-09-21",
+  "version": "2026-12-04",
   "repo": "sechang11/Agent0-Context-Framework",
   "branch": "main",
   "raw_base": "https://raw.githubusercontent.com/sechang11/Agent0-Context-Framework/main/",
@@ -60,6 +60,9 @@
     { "path": ".github/specs/_rooms.yml",                   "class": "template" },
     { "path": ".github/specs/_nodes.yml",                   "class": "template" },
     { "path": ".github/instructions/style.instructions.md", "class": "template" },
+    { "path": ".github/instructions/jobs.instructions.md",  "class": "additive" },
+    { "path": ".github/jobs/README.md",                     "class": "additive" },
+    { "path": ".github/jobs/.gitignore",                    "class": "template" },
     { "path": ".github/skills/web-debug/SKILL.md",          "class": "additive" },
     { "path": ".github/skills/responsive-design/SKILL.md",  "class": "additive" },
     { "path": ".github/skills/scaffolding/SKILL.md",        "class": "additive" },
@@ -99,6 +102,10 @@
     { "path": ".github/agents/_domain-expert-template.agent.md",    "class": "template" }
   ],
 
+  "always_read": [
+    { "path": ".github/instructions/jobs.instructions.md", "why": "how each conversation tracks its work as a job on the task board, and the job status that ends every reply. Read it now" }
+  ],
+
   "commands_table": [
     { "command": "/adopt-framework",   "purpose": "One-shot adoption — explore the codebase, interview, fill PROJECT slots" },
     { "command": "/spec",              "purpose": "Generate `requirements.md` + `design.md` + `tasks.md` for non-trivial work. Reads grill.md first when one exists and builds from those decisions" },
@@ -124,6 +131,17 @@
   ],
 
   "changelog": [
+    {
+      "version": "2026-12-04",
+      "notes": [
+        "**The task board.** All specs now opens on a Board: every feature a collapsible row, expanding into its tasks.md sections (the headings that directly group checkboxes — '## Phase 1', or '### Part A' under '## Tasks'; a container heading with nothing of its own never shows), then its items as cards in Backlog / In progress / Done. Free-form bullets under '## Doing' / '## Next' join as dashed note cards; a spec with no checkboxes shows once, placed by its status. Read live from every tasks.md on each open and on tab focus — compute on read, so it can't go stale. Toolbar: Active only, Show done, a WIP limit, expand/collapse all. List keeps the old flat view.",
+        "**Moving cards flips one byte.** Drag a card within its own section, or focus it and press ← →. The new POST /__scaffold/task reads tasks.md as bytes, checks the named line still says exactly what the board read (409 and nothing written if not — the board re-reads), and replaces the single character between the brackets. Built for real files: 105 of 108 tasks.md files across adopting projects are CRLF and full of em-dashes, and every byte but one is left alone. Write-gated by CANVAS_EDIT like the spec editor.",
+        "**Jobs: what each conversation thread is doing.** A job is one thread's plan — numbered items in the order it will finish them — in .github/jobs/<id>.md, written only by the thread that owns it, so threads running in parallel never touch the same file. Items link to spec items ('brain-relocation › 1.2 Validate…'). The board shows a card per active job (thread, progress, what it's on now, the numbered plan on expand) and badges every item a job holds (J2·3 = job 2, step 3). Job numbers are stable for life: J1 stays J1 after it finishes. Flags: an in-progress item NO job claims (stale, or a thread not using jobs), an item claimed by two jobs, a job out of step with tasks.md, a job untouched for a day.",
+        "**The job protocol** — new .github/instructions/jobs.instructions.md: work that changes code or specs gets a job; plan first; check other jobs before claiming an item; one item in progress per thread (parallelism comes from more threads, not more [~]); done means it works; edit only the box; pause or drop releases its [~]. And every reply ends with the same status block — what changed this turn (＋ Job added, ＋ Item added, ✓ Item complete, ✓ Job complete, ⏸, ✕) above the numbered plan (✓ ◐ ○), plus one line for the other running jobs — so you can follow a thread from its replies and every thread from the board.",
+        "**Hardened in review.** Search reaches item text (a spec shows if any of its items match; only the matching sections open, only matching cards show, done ones included). A job link that could mean two items — duplicate text, a shared prefix, a short phrase that starts several items — is flagged 'ambiguous' and left unlinked, never guessed, so a thread's badge can't land on the wrong card. Code fences close CommonMark-style (same character, at least as long), so a ```` block showing a ``` example doesn't count its checkboxes. A board re-read that began before a move can no longer undo it. Every toggle is keyboard-reachable (Enter / Space), and a card moved into hidden Done hands focus to that section's '✓ N done'. tasks.md files over 2 MB are skipped. Storage goes through a guard, so a browser that blocks it no longer crashes the panel. Protocol: an item added mid-job is inserted where it belongs and the queued items renumbered, and a thread keeps one active job.",
+        "**Reaching existing projects.** CLAUDE.md belongs to the project, so a rule every session must read can't arrive by file sync alone. New manifest list 'always_read', and /update-framework now appends any listed file missing from CLAUDE.md's '## Read first' list — append-only, like the command table — or asks where it goes if there's no such heading. /standup opens with a Jobs section. .github/jobs/.gitignore keeps job files local by default (a template, so deleting its '*' line to commit them sticks). Routes /__scaffold/tasks, /jobs and /task documented in the scaffolding skill for in-app hosts; without them the board falls back to FEATURE_TREE.json, read-only."
+      ]
+    },
     {
       "version": "2026-09-21",
       "notes": [

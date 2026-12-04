@@ -58,7 +58,11 @@ Build a plan as a structured list — one line per file with its bucket. **Print
    - Read the existing table under the `## Slash commands` heading.
    - For each entry in the manifest's `commands_table`, if no row with that `command` exists in the local table, append a row. Match on the exact command string.
    - Never remove rows the user added manually. Never reorder.
-3. Write the manifest version to `.github/.framework-version` (create parent dirs if needed). This is the new baseline.
+3. Sync the **always-read** files into `CLAUDE.md`. `CLAUDE.md` belongs to the project, so a rule that must reach every session (like `.github/instructions/jobs.instructions.md`) can't arrive by file sync alone — it has to be named in the list Claude reads at the start of every session.
+   - For each entry in the manifest's `always_read` array, check whether its `path` is mentioned anywhere in `CLAUDE.md`. If it is, skip it.
+   - If not, append it to the numbered list under the `## Read first` heading, continuing the numbering: ``N. `{path}` — {why}.``
+   - Never remove, reword or reorder existing lines. If `CLAUDE.md` has no `## Read first` heading, don't guess where it goes: show the line in the Phase 5 report and ask the user where to put it.
+4. Write the manifest version to `.github/.framework-version` (create parent dirs if needed). This is the new baseline.
 
 If any download fails, **stop**, report which file failed, and leave the project in a partial state — the user can re-run after fixing connectivity. Do not roll back partial downloads; `/update-framework` is meant to be re-runnable.
 
@@ -76,6 +80,7 @@ Print a structured summary:
   Skipped (template, already customized): N
 
   CLAUDE.md table: M new row(s) appended
+  CLAUDE.md Read first: K line(s) appended   (name each file)
   Baseline written to .github/.framework-version
 
 Changelog entries since your previous version:
@@ -88,6 +93,8 @@ Next steps:
 ```
 
 If any **template** files were added, list them explicitly and remind the user to fill the `PROJECT:` slots (or re-run `/adopt-framework`).
+
+If an `always_read` line was appended to `CLAUDE.md`, say so by name — it's a file the project owns, so the user should never find an edit there they weren't told about. If the line couldn't be placed (no `## Read first` heading), print it and ask where it goes.
 
 ## Rules
 

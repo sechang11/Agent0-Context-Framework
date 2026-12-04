@@ -18,6 +18,17 @@
 
   const BASE = "/__scaffold";
   const LS_OPEN = "a0scaffold.open", LS_TAB = "a0scaffold.tab", LS_FS = "a0scaffold.fs";
+  // Storage can be missing or throw (privacy modes, sandboxed frames, blocked site data).
+  // Fall back to memory so the panel still works — it just won't remember between visits.
+  const LS = (() => {
+    try { const s = window.localStorage; s.setItem("__a0", "1"); s.removeItem("__a0"); return s; }
+    catch (e) { const m = {}; return { getItem: k => (k in m ? m[k] : null), setItem: (k, v) => { m[k] = String(v); }, removeItem: k => { delete m[k]; } }; }
+  })();
+  const LS_VIEW = "a0scaffold.view", LS_BOPEN = "a0scaffold.board.open", LS_BOPTS = "a0scaffold.board.opts";
+  const readLS = (k, fb) => {
+    try { const v = JSON.parse(LS.getItem(k)); return v && typeof v === "object" ? v : fb; }
+    catch (e) { return fb; }
+  };
 
   /* STANDALONE mode: the same panel served as its own page (canvas-server's /specs)
      instead of injected over a host app. There's no route to match, so the node is
@@ -27,15 +38,21 @@
 
   const S = {
     data: null, err: null,
-    open: STANDALONE || localStorage.getItem(LS_OPEN) === "1",
-    tab: STANDALONE ? (localStorage.getItem(LS_TAB) === "req" ? "req" : "all")
-                    : (localStorage.getItem(LS_TAB) || "page"),
+    open: STANDALONE || LS.getItem(LS_OPEN) === "1",
+    tab: STANDALONE ? (LS.getItem(LS_TAB) === "req" ? "req" : "all")
+                    : (LS.getItem(LS_TAB) || "page"),
     nodeId: null,           // manual node selection (null = follow the route)
     editing: false, doc: "", dirty: false,
-    fs: +localStorage.getItem(LS_FS) || 12.5,
+    fs: +LS.getItem(LS_FS) || 12.5,
     q: "", qFocus: false,
     toast: null, toastBad: false, toastTimer: 0,
     saving: false,
+    // the board: All specs as features -> sections -> items, plus each thread's job
+    view: LS.getItem(LS_VIEW) === "list" ? "list" : "board",
+    tasks: undefined, jobs: undefined, boardBusy: false,
+    bOpen: readLS(LS_BOPEN, {}),
+    bOpts: Object.assign({ activeOnly: false, showDone: false, wip: 3 }, readLS(LS_BOPTS, {})),
+    drag: null, focusCard: null,
   };
 
   /* ---------------- data helpers ---------------- */
@@ -187,7 +204,7 @@
   /* ---------------- server ---------------- */
   async function jf(path, opts) {
     const r = await fetch(BASE + path, opts);
-    if (!r.ok) throw new Error("HTTP " + r.status);
+    if (!r.ok) { const e = new Error("HTTP " + r.status); e.status = r.status; throw e; }
     return r.json();
   }
   const post = (path, body) => jf(path, {
@@ -233,6 +250,337 @@
       toast("Queued for Claude's next session · no AI call was made");
     } catch (e) { toast("Queue failed: " + e.message, true); }
     render();
+  }
+
+  /* ---------------- the board: features, items, jobs ----------------
+     Every spec's tasks.md is already a board: "- [ ]" backlog, "- [~]" in progress,
+     "- [x]" done. The heading that directly groups a run of checkboxes is the
+     sub-feature ("## Phase 1", or "### Part A" under a "## Tasks" container); a
+     container heading with no items of its own never shows. Free-form bullets under
+     "## Doing" / "## Next" are the spec's own queue and join the board as notes —
+     there's no box to flip, so they don't drag.
+
+     A JOB is one thread's plan: .github/jobs/<id>.md, numbered in the order the
+     thread will finish its items, written only by that thread. A job item that names
+     a spec ("brain-relocation › 1.2 Validate…") is linked to that spec's item, so the
+     board can show which thread holds which item.
+
+     As with the spec editor, every bit of Markdown is parsed HERE. The server only
+     returns raw files and flips one character, which keeps its writes easy to audit. */
+  const COLS = ["next", "doing", "done"];
+  const COL_LABEL = { next: "Backlog", doing: "In progress", done: "Done" };
+  const BOX = { next: " ", doing: "~", done: "x" };
+  const STATUS_COL = { planned: "next", "in-progress": "doing", built: "done", verified: "done" };
+  const JOB_COLORS = ["#79c0ff", "#d2a8ff", "#56d4dd", "#7ee787", "#f778ba", "#e3b341"];
+  const BOX_RE = /^(\s*(?:[-*+]|\d+[.)])\s+\[)([ xX~])\]\s*(.*)$/;
+
+  const titleOf = id => { const t = String(id).replace(/[-_]+/g, " ").trim(); return t.charAt(0).toUpperCase() + t.slice(1); };
+  const inlineCode = t => esc(t).replace(/`([^`]+)`/g, "<code>$1</code>");
+  const tally = cards => { const c = { next: 0, doing: 0, done: 0 }; cards.forEach(k => { c[k.state]++; }); return c; };
+  // Emphasis is stripped OUTSIDE code spans only: a bold marker that opens on one line and
+  // closes on the next must not leave a stray "**", and `f(**kwargs)` must survive intact.
+  function cardText(s) {
+    return String(s == null ? "" : s)
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .split(/(`[^`]*`)/)
+      .map((p, i) => i % 2 ? p : p.replace(/\*\*/g, "").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1"))
+      .join("")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function parseTasks(md) {
+    const lines = String(md == null ? "" : md).split(/\r?\n/);
+    const secs = [];
+    let cur = null, h2 = "", fence = null, queue = null, last = null;
+    const open = (title, path) => { cur = { title, path, cards: [] }; secs.push(cur); last = null; };
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i];
+      // A fence closes only on the same character, at least as long, with nothing after it —
+      // so a ```` block can show a ``` example without its checkboxes counting as real items.
+      if (fence) {
+        const c = ln.match(/^\s*(`{3,}|~{3,})\s*$/);
+        if (c && c[1][0] === fence[0] && c[1].length >= fence.length) fence = null;
+        continue;
+      }
+      const f = ln.match(/^\s*(`{3,}|~{3,})/);
+      if (f) { fence = f[1]; last = null; continue; }
+      let m = ln.match(/^(#{1,4})\s+(.*?)\s*#*\s*$/);
+      if (m) {
+        const t = cardText(m[2]);
+        if (m[1] === "#") { h2 = ""; queue = null; last = null; continue; }      // the page title
+        if (m[1] === "##") {
+          h2 = t;
+          queue = /^(doing|next)$/i.test(t) ? t.toLowerCase() : null;
+          open(t, t);
+        } else open(t, h2 ? h2 + " › " + t : t);
+        continue;
+      }
+      m = ln.match(BOX_RE);
+      if (m) {
+        const text = cardText(m[3]);
+        if (!text) { last = null; continue; }
+        if (!cur) open("", "");
+        last = { line: i + 1, state: m[2] === " " ? "next" : m[2] === "~" ? "doing" : "done",
+                 text, full: text, sub: m[1].search(/\S/) > 0, box: true };
+        cur.cards.push(last);
+        continue;
+      }
+      if (queue) {
+        m = ln.match(/^[-*+]\s+(.*)$/);
+        if (m) {
+          const text = cardText(m[1]);
+          // "(what you're actively working on)" and its kin are template placeholders
+          if (!text || /^\(.*\)$/.test(text)) { last = null; continue; }
+          if (!cur) open("", "");
+          last = { line: i + 1, state: queue === "doing" ? "doing" : "next", text, full: text, sub: false, box: false };
+          cur.cards.push(last);
+          continue;
+        }
+      }
+      if (last && /^\s{2,}\S/.test(ln) && !/^\s*(?:[-*+]|\d+[.)])\s/.test(ln)) {
+        last.full += " " + cardText(ln);              // a wrapped item keeps all its text for the tooltip
+        continue;
+      }
+      if (!ln.trim()) last = null;
+    }
+    return secs.filter(s => s.cards.length);
+  }
+
+  function todoSections(n) {                           // snapshot mode: FEATURE_TREE.json's flat todo
+    const t = n.todo || {}, cards = [];
+    COLS.forEach(c => (t[c] || []).forEach(x => {
+      const text = cardText(x);
+      if (text) cards.push({ state: c, text, full: text, sub: false, box: false });
+    }));
+    return cards.length ? [{ title: "", path: "", cards }] : [];
+  }
+
+  function parseJob(id, md, mtime) {
+    const lines = String(md == null ? "" : md).split(/\r?\n/);
+    const meta = {};
+    let i = 0;
+    if (/^---\s*$/.test(lines[0] || "")) {
+      for (i = 1; i < lines.length && !/^---\s*$/.test(lines[i]); i++) {
+        const m = lines[i].match(/^([A-Za-z_]+)\s*:\s*(.*)$/);
+        if (m) meta[m[1].toLowerCase()] = m[2].trim();
+      }
+      i++;
+    }
+    const items = [];
+    for (; i < lines.length; i++) {
+      const m = lines[i].match(/^\s*(\d+)[.)]\s+\[([ xX~])\]\s+(.*)$/);
+      if (!m) {
+        const h = !meta.title && lines[i].match(/^#\s+(.*)$/);
+        if (h) meta.title = h[1].replace(/^Job:\s*/i, "").trim();
+        continue;
+      }
+      const body = m[3].trim(), parts = body.split(/\s+›\s+/);
+      const named = parts.length > 1 && /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(parts[0]);
+      items.push({ n: +m[1], state: m[2] === " " ? "next" : m[2] === "~" ? "doing" : "done",
+                   spec: named ? parts[0] : null, text: cardText(named ? parts[parts.length - 1] : body) });
+    }
+    return { id, title: meta.title || titleOf(id), thread: meta.thread || "",
+             status: (meta.status || "active").toLowerCase(), started: meta.started || "", mtime: mtime || 0, items };
+  }
+
+  /* Find the spec item a job item points at: exact text, then a prefix, then a leading item
+     number ("1.2", "D15"). Each step links only when exactly ONE item matches — a link that
+     could mean two items is left unlinked and flagged, never guessed, because a wrong link
+     puts a thread's badge on the wrong card and clears an orphan that is still an orphan. */
+  const norm = s => cardText(s).toLowerCase().replace(/[`*_]/g, "").replace(/[\s.:;,!?]+$/, "").replace(/\s+/g, " ").trim();
+  function linkJobItem(it, specCards) {
+    if (!it.spec) return {};
+    const cards = specCards[it.spec];
+    if (!cards) return { missing: "spec" };
+    const t = norm(it.text);
+    const pick = hits => hits.length === 1 ? { card: hits[0] } : hits.length > 1 ? { missing: "ambiguous" } : null;
+    const exact = pick(cards.filter(k => norm(k.text) === t));
+    if (exact) return exact;
+    if (t.length >= 12) {
+      const pre = pick(cards.filter(k => { const a = norm(k.text); return a.length >= 12 && (a.startsWith(t) || t.startsWith(a)); }));
+      if (pre) return pre;
+    }
+    const tok = (t.match(/^([a-z]?\d+(?:\.\d+)*[a-z]?)\s/) || [])[1];
+    const num = tok && pick(cards.filter(k => norm(k.text).startsWith(tok + " ")));
+    if (num) return num;
+    // Too short to link on, but say WHY: text that starts several items is ambiguous, not missing.
+    if (t && cards.filter(k => norm(k.text).startsWith(t)).length > 1) return { missing: "ambiguous" };
+    return { missing: "item" };
+  }
+
+  const _parsed = {};
+  function parsedFor(id, md) {
+    const c = _parsed[id];
+    if (c && c.md === md) return c.secs;
+    const secs = parseTasks(md);
+    _parsed[id] = { md, secs };
+    return secs;
+  }
+
+  const JOB_RANK = { active: 0, paused: 1, done: 2, dropped: 3 };
+  function boardModel() {
+    const live = !!(S.tasks && S.tasks.live), by = byId(), ids = [];
+    nodes().forEach(n => {
+      const has = live && Object.prototype.hasOwnProperty.call(S.tasks.files, n.id);
+      if (specd(n) || has || (!live && todoSections(n).length)) ids.push(n.id);
+    });
+    if (live) Object.keys(S.tasks.files).forEach(id => { if (!by[id]) ids.push(id); });   // newer than the tree
+
+    const rows = ids.map(id => {
+      const n = by[id] || { id, title: titleOf(id), room: null, status: "planned", _new: true };
+      const secs = live ? (S.tasks.files[id] != null ? parsedFor(id, S.tasks.files[id]) : []) : todoSections(n);
+      const all = [];
+      secs.forEach((s, si) => { s.count = tally(s.cards); s.cards.forEach(k => { k.si = si; k.spec = id; all.push(k); }); });
+      const count = tally(all), fallback = all.length ? null : (STATUS_COL[n.status] || "next");
+      return { n, id, secs, all, count, fallback, active: count.doing > 0 || fallback === "doing" };
+    });
+
+    const specCards = {};
+    rows.forEach(r => { specCards[r.id] = r.all; });
+    const jobs = Object.keys(S.jobs || {}).map(id => parseJob(id, S.jobs[id].md, S.jobs[id].mtime));
+    // Stable numbers: J1 is the first job started here, and a job keeps its number (and its
+    // colour) for life — finishing J1 must not turn J2 into J1. No start time? Use the file's.
+    const startKey = j => j.started || (j.mtime ? new Date(j.mtime).toISOString().slice(0, 16).replace("T", " ") : "9999");
+    jobs.slice().sort((a, b) => startKey(a).localeCompare(startKey(b)) || a.id.localeCompare(b.id))
+      .forEach((j, i) => { j.num = i + 1; });
+    jobs.sort((a, b) => ((JOB_RANK[a.status] ?? 4) - (JOB_RANK[b.status] ?? 4)) || (a.num - b.num));
+    const claims = new Map();
+    jobs.forEach(j => {
+      j.live = j.status === "active" || j.status === "paused";
+      j.color = j.live ? JOB_COLORS[(j.num - 1) % JOB_COLORS.length] : "#8b949e";
+      j.tag = "J" + j.num;
+      j.items.forEach(it => {
+        const L = linkJobItem(it, specCards);
+        it.link = L.card || null;
+        it.missing = L.missing || null;
+        it.drift = it.link && it.link.state !== it.state ? it.link.state : null;   // tasks.md disagrees
+        if (j.live && it.link) { if (!claims.has(it.link)) claims.set(it.link, []); claims.get(it.link).push({ job: j, item: it }); }
+      });
+      j.done = j.items.filter(x => x.state === "done").length;
+      j.doing = j.items.filter(x => x.state === "doing");
+      j.now = j.doing[0] || j.items.find(x => x.state === "next") || null;
+      j.stale = j.status === "active" && j.mtime > 0 && Date.now() - j.mtime > 24 * 3600e3;
+    });
+
+    // Search reaches item text too: a spec shows if its name or any of its items match, and
+    // while searching, the sections holding matches open and show only the matching cards.
+    const q = S.q.trim().toLowerCase();
+    let hits = 0;
+    rows.forEach(r => {
+      r.hits = 0;
+      r.all.forEach(k => { k.hit = !!q && (k.full || k.text).toLowerCase().includes(q); if (k.hit) r.hits++; });
+      r.named = !q || r.id.toLowerCase().includes(q) || String(r.n.title || "").toLowerCase().includes(q) || String(r.n.room || "").toLowerCase().includes(q);
+      hits += r.hits;
+    });
+    const shown = rows.filter(r => (!S.bOpts.activeOnly || r.active) && (r.named || r.hits > 0));
+    const rank = r => r.count.doing + (r.fallback === "doing" ? 1 : 0);
+    const sortRows = rs => rs.slice().sort((a, b) => (rank(b) - rank(a)) ||
+      ((b.count.next > 0) - (a.count.next > 0)) || String(a.n.title || a.id).localeCompare(String(b.n.title || b.id)));
+    const groups = [], declared = roomsList();
+    declared.forEach(rm => {
+      const rs = shown.filter(r => r.n.room === rm.id);
+      if (rs.length) groups.push({ title: rm.title || rm.id, rows: sortRows(rs) });
+    });
+    const rest = shown.filter(r => !declared.some(rm => rm.id === r.n.room));
+    if (rest.length) groups.push({ title: "Ungrouped", rows: sortRows(rest) });
+
+    const totals = rows.reduce((t, r) => {
+      t.items += r.all.length; t.doing += r.count.doing; t.active += r.active ? 1 : 0; return t;
+    }, { items: 0, doing: 0, active: 0 });
+    // Once any thread runs a job, an in-progress checkbox that NO active job claims is an
+    // orphan: stale, or held by a thread that isn't using jobs. (With no jobs at all every
+    // item would qualify, which says nothing — so the signal waits for the first job.)
+    const jobsOn = jobs.some(j => j.live);
+    totals.orphans = 0;
+    rows.forEach(r => r.all.forEach(k => {
+      k.orphan = jobsOn && k.box && k.state === "doing" && !claims.has(k);
+      if (k.orphan) totals.orphans++;
+    }));
+    return { live, rows, groups, jobs, claims, totals, q, hits };
+  }
+
+  async function loadBoard(force) {
+    if (S.boardBusy && !force) return;
+    S.boardBusy = true;
+    const touched = new Set();                  // specs moved while this read is in flight
+    S.touched = touched;
+    const [t, j] = await Promise.all([
+      jf("/tasks").then(d => ({ live: true, files: (d && d.files) || {} }), e => ({ live: false, files: {}, why: e.status })),
+      jf("/jobs").then(d => (d && d.jobs) || {}, () => ({})),
+    ]);
+    if (S.touched === touched) S.touched = null;
+    // a re-read that fails keeps what's on screen instead of dropping to the snapshot
+    if (force && S.tasks && S.tasks.live && !t.live) toast("Couldn't re-read tasks.md — showing what was loaded", true);
+    else {
+      // the read may predate a move made meanwhile: keep those specs as the board has them
+      if (t.live && S.tasks && S.tasks.live) touched.forEach(id => { if (id in S.tasks.files) t.files[id] = S.tasks.files[id]; });
+      S.tasks = t;
+    }
+    S.jobs = j;
+    S.boardBusy = false;
+    render();
+  }
+
+  // Byte-faithful edit of one line, mirroring the server: only the bracketed character changes.
+  function lineAt(raw, line) {
+    let s = 0;
+    for (let k = 1; k < line; k++) { const j = raw.indexOf("\n", s); if (j < 0) return null; s = j + 1; }
+    let e = raw.indexOf("\n", s);
+    if (e < 0) e = raw.length;
+    let t = raw.slice(s, e);
+    if (t.endsWith("\r")) t = t.slice(0, -1);
+    return { start: s, text: t };
+  }
+  function flipBox(raw, line, ch) {
+    const L = lineAt(raw, line);
+    if (!L) return null;
+    const m = L.text.match(/^(\s*(?:[-*+]|\d+[.)])\s+\[)[ xX~]\]/);
+    if (!m) return null;
+    const pos = L.start + m[1].length;
+    return { out: raw.slice(0, pos) + ch + raw.slice(pos + 1), expect: L.text };
+  }
+
+  async function moveCard(spec, line, to) {
+    if (!editable() || !(S.tasks && S.tasks.live) || !BOX[to]) return;
+    const raw = S.tasks.files[spec];
+    if (raw == null) return;
+    const f = flipBox(raw, line, BOX[to]);
+    if (!f || f.out === raw) return;
+    S.tasks.files[spec] = f.out;                      // optimistic: the card moves now
+    if (S.touched) S.touched.add(spec);
+    const card = (parsedFor(spec, raw).flatMap(s => s.cards).find(k => k.line === line)) || {};
+    S.focusCard = spec + "|" + line + "|" + (card.si == null ? "" : card.si);
+    render();
+    try { await post("/task", { node: spec, line, expect: f.expect, to: BOX[to] }); }
+    catch (e) {
+      S.tasks.files[spec] = raw;
+      if (e.status === 409) { toast("That tasks.md changed on disk — re-reading the board", true); await loadBoard(true); }
+      else toast("Couldn't move it: " + e.message, true);
+      render();
+    }
+  }
+  function nudge(el, d) {
+    const to = COLS[COLS.indexOf(el.dataset.state) + d];
+    if (to) moveCard(el.dataset.spec, +el.dataset.line, to);
+  }
+  const bOpen = (key, dflt) => (Object.prototype.hasOwnProperty.call(S.bOpen, key) ? !!S.bOpen[key] : dflt);
+  const saveBOpen = () => { try { LS.setItem(LS_BOPEN, JSON.stringify(S.bOpen)); } catch (e) { /* storage full or blocked */ } };
+  const saveBOpts = () => { try { LS.setItem(LS_BOPTS, JSON.stringify(S.bOpts)); } catch (e) { /* storage blocked */ } };
+  function setAll(v) {
+    boardModel().rows.forEach(r => {
+      if (!r.secs.length) return;
+      S.bOpen["s:" + r.id] = v;
+      if (r.secs.length > 1) r.secs.forEach(s => { S.bOpen["c:" + r.id + ":" + s.path] = v; });
+    });
+    saveBOpen(); render();
+  }
+  function goSpec(id) {
+    S.bOpen["s:" + id] = true; saveBOpen();
+    if (S.tab !== "all" || S.view !== "board") { S.tab = "all"; S.view = "board"; persist(); }
+    render();
+    const el = root.querySelector('[id="b-' + CSS.escape(id) + '"]');
+    if (el) el.scrollIntoView({ block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
   }
 
   async function removeReq(id) {
@@ -400,6 +748,106 @@
       .errbox b { color: var(--red); }
       .errbox code { color: var(--blue); font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; }
       .link { color: var(--blue); cursor: pointer; font-weight: 600; }
+      /* ── the board ─────────────────────────────────────────────── */
+      .drawer.solo.board { max-width: 1320px; }
+      .bdbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+      .bdbar .sp { flex: 1; }
+      .seg { display: flex; flex: none; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
+      .seg button { padding: 6px 12px; background: var(--panel); color: var(--dim); border: none;
+        border-right: 1px solid var(--border); font: 600 11.5px system-ui, sans-serif; cursor: pointer; }
+      .seg button:last-child { border-right: none; }
+      .seg button.on { background: var(--panel2); color: var(--text); }
+      .search.sm { width: auto; flex: 1; min-width: 150px; margin: 0; padding: 6px 10px; }
+      [role=button]:focus-visible, [role=checkbox]:focus-visible, .dpill:focus-visible, .lnk:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; border-radius: 5px; }
+      .chk { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--dim); cursor: pointer; user-select: none; }
+      .chk .box { width: 12px; height: 12px; border: 1px solid var(--dim); border-radius: 3px; }
+      .chk .box.on { background: var(--blue); border-color: var(--blue); }
+      .wipc { display: flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--dim); }
+      .wipc button { width: 20px; height: 20px; padding: 0; border-radius: 5px; border: 1px solid var(--border);
+        background: var(--panel); color: var(--text); font: 600 12px system-ui, sans-serif; line-height: 1; cursor: pointer; }
+      .wipc b { min-width: 16px; text-align: center; color: var(--text); font-variant-numeric: tabular-nums; }
+      .lnk { background: none; border: none; padding: 2px 4px; color: var(--blue); font: 600 11.5px system-ui, sans-serif; cursor: pointer; }
+      .bdsum { margin: -3px 0 11px; font-size: 11px; color: var(--dim); }
+      .bdsum b { color: var(--amber); }
+      .jobs { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 8px; margin-bottom: 12px; }
+      .jobs-empty { margin-bottom: 12px; padding: 9px 11px; border: 1px dashed var(--border); border-radius: 9px;
+        font-size: 11.5px; line-height: 1.5; color: var(--dim); }
+      .jobs-empty code, .jm code { font: 11px ui-monospace, Consolas, monospace; color: var(--blue); }
+      .job { border: 1px solid var(--border); border-left: 3px solid var(--jc); border-radius: 9px; background: var(--panel); padding: 8px 10px; }
+      .job.fin { opacity: .7; }
+      .jh { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+      .jtag, .jbadge { flex: none; padding: 1px 6px; border-radius: 5px; background: var(--jc); color: #0d1117;
+        font: 700 10px ui-monospace, Consolas, monospace; }
+      .jt { flex: 1; min-width: 0; font-weight: 700; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .jp { font: 600 11px ui-monospace, Consolas, monospace; color: var(--dim); font-variant-numeric: tabular-nums; }
+      .jbar { height: 3px; margin: 7px 0 6px; border-radius: 2px; background: var(--border); overflow: hidden; }
+      .jbar i { display: block; height: 100%; background: var(--jc); }
+      .jm { display: flex; flex-wrap: wrap; gap: 6px; font-size: 10.5px; color: var(--dim); }
+      .jflag { color: var(--red); }
+      .jnow { margin-top: 5px; font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .jnow b { color: var(--amber); font-weight: 600; }
+      .jplan { margin: 8px 0 0; padding: 7px 0 0 24px; border-top: 1px solid var(--border); font-size: 11.5px; line-height: 1.55; }
+      .ji { margin: 2px 0; }
+      .ji.done { color: var(--dim); }
+      .jg { display: inline-block; width: 15px; color: var(--dim); }
+      .ji.doing .jg { color: var(--amber); }
+      .ji.done .jg { color: var(--green); }
+      .jspec { margin-left: 6px; padding: 0 5px; border: 1px solid var(--border); border-radius: 4px; font-size: 10px; color: var(--blue); cursor: pointer; white-space: nowrap; }
+      .jspec.miss { color: var(--red); cursor: help; }
+      .jdrift { margin-left: 6px; font-size: 10px; color: var(--amber); white-space: nowrap; }
+      .jfin { margin: -4px 0 12px; }
+      .bd { border: 1px solid var(--border); border-radius: 10px; overflow-x: auto; }
+      .bdi { min-width: 640px; }
+      .br { display: grid; grid-template-columns: minmax(210px, 1.7fr) repeat(3, minmax(0, 1fr)); border-top: 1px solid var(--border); }
+      .br > div { min-width: 0; padding: 7px 9px; }
+      .br.room { border-top: none; }
+      .br.room > div { padding: 13px 9px 5px; font: 700 10.5px system-ui, sans-serif; letter-spacing: .06em;
+        text-transform: uppercase; color: var(--dim); }
+      .br.room .ch { text-align: center; font-weight: 600; letter-spacing: .04em; }
+      .br.room .ch.doing { color: var(--amber); }
+      .br .lab { display: flex; align-items: center; gap: 7px; }
+      .br .lab[data-act] { cursor: pointer; }
+      .car { flex: none; width: 10px; font-size: 9px; color: var(--dim); }
+      .br.spec { background: var(--panel); }
+      .br.spec:hover { background: var(--panel2); }
+      .br.spec .t { min-width: 0; font-size: 12.5px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .br.spec.act .t::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px;
+        border-radius: 50%; background: var(--amber); vertical-align: 1px; }
+      .br .open { flex: none; margin-left: auto; padding: 0 5px; border-radius: 4px; font-size: 11px; color: var(--dim); cursor: pointer; }
+      .br .open:hover { color: var(--blue); background: var(--bg); }
+      .br .tg { flex: none; padding: 0 5px; border: 1px solid var(--border); border-radius: 4px; font-size: 9.5px; color: var(--amber); }
+      .br.bsec .lab { padding-left: 22px; }
+      .br.bsec .st { min-width: 0; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .num { align-self: center; text-align: center; font: 600 12px ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+      .num.z { color: var(--dim); opacity: .4; }
+      .num.over { color: var(--red); }
+      .stc { padding: 2px 7px; border: 1px dashed var(--border); border-radius: 999px; font: 600 10px system-ui, sans-serif; color: var(--dim); }
+      .br.cards { background: var(--bg); border-top: 1px dashed var(--border); }
+      .br.cards > div { padding: 6px; }
+      .kcell { display: flex; flex-direction: column; gap: 5px; min-height: 30px; border-radius: 7px; }
+      .kcell.over { background: #79c0ff12; outline: 1px dashed var(--blue); outline-offset: -2px; }
+      .kc { position: relative; padding: 6px 8px; border: 1px solid var(--border); border-radius: 7px;
+        background: var(--panel2); font-size: 11.5px; line-height: 1.42; color: var(--text); }
+      .kc[draggable="true"] { cursor: grab; }
+      .kc[data-state="doing"] { border-left: 3px solid var(--amber); }
+      .kc[data-state="done"] { color: var(--dim); }
+      .kc.free { border-style: dashed; background: transparent; }
+      .kc.sub { margin-left: 10px; }
+      .kc.clash { border-color: var(--red); }
+      .kc.orphan { border-left-style: dotted; }
+      .orph { color: var(--amber); cursor: help; }
+      .kc.lift { opacity: .4; }
+      .kc:focus { outline: 2px solid var(--blue); outline-offset: 1px; }
+      .kc .kt { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+      .kc .kb { display: inline-flex; gap: 3px; margin-right: 5px; vertical-align: 1px; }
+      .kc code { font: 11px ui-monospace, Consolas, monospace; color: var(--blue); }
+      .kc .mv { position: absolute; top: 3px; right: 3px; display: none; gap: 2px; }
+      .kc:hover .mv, .kc:focus .mv, .kc:focus-within .mv { display: flex; }
+      .kc .mv button { width: 18px; height: 18px; padding: 0; border: 1px solid var(--border); border-radius: 4px;
+        background: var(--bg); color: var(--text); font-size: 8px; line-height: 1; cursor: pointer; }
+      .kc .mv button:hover { border-color: var(--blue); color: var(--blue); }
+      .dpill { font: inherit; background: none; align-self: flex-start; padding: 3px 9px; border: 1px solid var(--border); border-radius: 999px;
+        font-size: 11px; color: var(--green); cursor: pointer; }
       @media (prefers-reduced-motion: reduce) { .drawer, .toast { animation: none; } }
     </style>`;
   }
@@ -508,6 +956,149 @@
   }
 
   function allTab() {
+    return `<div class="bdbar">
+        <div class="seg">${[["board", "Board"], ["list", "List"]].map(([v, l]) =>
+          `<button data-act="b-view" data-v="${v}" class="${S.view === v ? "on" : ""}">${l}</button>`).join("")}</div>
+        <input class="search sm" id="q" placeholder="Search ${nodes().length} specs and their items…" value="${esc(S.q)}" data-act="q">
+      </div>` + (S.view === "list" ? listView() : boardView());
+  }
+
+  function boardView() {
+    if (S.tasks === undefined || S.jobs === undefined) loadBoard();
+    const M = boardModel(), o = S.bOpts;
+    const canMove = editable() && M.live;
+    return `<div class="bdbar">
+        <span class="chk" data-act="b-opt" data-k="activeOnly" tabindex="0" role="checkbox" aria-checked="${!!o.activeOnly}"><span class="box${o.activeOnly ? " on" : ""}"></span>Active only</span>
+        <span class="chk" data-act="b-opt" data-k="showDone" tabindex="0" role="checkbox" aria-checked="${!!o.showDone}"><span class="box${o.showDone ? " on" : ""}"></span>Show done</span>
+        <span class="wipc" title="Flag a feature with more than this many items in progress">WIP limit
+          <button data-act="b-wip" data-d="-1" aria-label="Lower the WIP limit">−</button><b>${o.wip}</b><button data-act="b-wip" data-d="1" aria-label="Raise the WIP limit">+</button></span>
+        <span class="sp"></span>
+        <button class="lnk" data-act="b-all" data-v="1">Expand all</button>
+        <button class="lnk" data-act="b-all" data-v="0">Collapse all</button>
+        <button class="lnk" data-act="b-reload" title="Re-read every tasks.md and job file">↻</button>
+      </div>
+      <div class="bdsum">${M.q ? `<b>${M.hits}</b> item${M.hits === 1 ? "" : "s"} match “${esc(S.q.trim())}” · ` : ""}${M.totals.items} items · <b>${M.totals.doing}</b> in progress${M.totals.orphans
+        ? ` <span class="orph" title="Marked in progress in tasks.md, but no active job claims them — stale, or held by a thread that isn't using jobs">(${M.totals.orphans} with no thread)</span>` : ""} · ${M.totals.active} feature${M.totals.active === 1 ? "" : "s"} active · ${
+        S.tasks === undefined ? "reading tasks…" : M.live ? "live from tasks.md" : "snapshot from FEATURE_TREE.json"}${
+        canMove ? " · drag a card, or focus it and press ← →" : M.live ? " · read-only" : ""}</div>
+      ${jobsStrip(M)}${featureGrid(M, canMove)}`;
+  }
+
+  function jobsStrip(M) {
+    if (!M.jobs.length) return M.live ? `<div class="jobs-empty">No jobs yet. When a Claude thread takes on work, it writes its numbered plan
+      to <code>.github/jobs/</code> and it appears here — one card per thread, so you can see what each one is doing.</div>` : "";
+    const live = M.jobs.filter(j => j.live), fin = M.jobs.filter(j => !j.live);
+    let h = live.length ? `<div class="jobs">${live.map(jobCard).join("")}</div>` : "";
+    if (fin.length) {
+      const open = bOpen("jobs:fin", false);
+      h += `<div class="jfin"><button class="lnk" data-act="b-tog" data-key="jobs:fin" data-open="${open ? 1 : 0}" aria-expanded="${open}">${open ? "▼" : "▶"} ${
+        fin.length} finished job${fin.length === 1 ? "" : "s"}</button></div>${open ? `<div class="jobs">${fin.map(jobCard).join("")}</div>` : ""}`;
+    }
+    return h;
+  }
+
+  function jobCard(j) {
+    const k = "job:" + j.id, open = bOpen(k, false), total = j.items.length;
+    const flags = [];
+    if (j.stale) flags.push(`<span class="jflag" title="No update in over a day — the thread may have stopped mid-job">stale</span>`);
+    if (j.doing.length > 1) flags.push(`<span class="jflag" title="A thread works one item at a time">${j.doing.length} in progress</span>`);
+    const drift = j.items.filter(it => it.drift).length, lost = j.items.filter(it => it.missing).length;
+    if (drift) flags.push(`<span class="jflag" title="tasks.md disagrees with the job on ${drift} item${drift === 1 ? "" : "s"}">${drift} out of step</span>`);
+    if (lost) flags.push(`<span class="jflag" title="${lost} item${lost === 1 ? "" : "s"} name a spec item that can't be found">${lost} unlinked</span>`);
+    return `<div class="job${j.live ? "" : " fin"}" style="--jc:${j.color}">
+      <div class="jh" data-act="b-tog" data-key="${esc(k)}" data-open="${open ? 1 : 0}" tabindex="0" role="button" aria-expanded="${open}" title="${open ? "Hide" : "Show"} the plan">
+        <span class="jtag">${esc(j.tag)}</span><span class="jt">${esc(j.title)}</span><span class="jp">${j.done}/${total}</span></div>
+      <div class="jbar"><i style="width:${total ? Math.round(100 * j.done / total) : 0}%"></i></div>
+      <div class="jm"><span>${esc(j.thread || "thread not named")}</span>${j.status !== "active" ? `<span>· ${esc(j.status)}</span>` : ""}${
+        j.mtime ? `<span>· ${timeAgo(j.mtime)}</span>` : ""}${flags.join("")}</div>
+      ${j.live && j.now ? `<div class="jnow"><b>${j.now.state === "doing" ? "Now" : "Next"}</b> ${j.now.n}. ${esc(j.now.text)}</div>` : ""}
+      ${open ? `<ol class="jplan">${j.items.map(jobItem).join("")}</ol>` : ""}
+    </div>`;
+  }
+
+  function jobItem(it) {
+    const g = it.state === "done" ? "✓" : it.state === "doing" ? "◐" : "○";
+    const where = !it.spec ? "" : it.link
+      ? `<span class="jspec" data-act="b-go" data-id="${esc(it.spec)}" tabindex="0" role="button" title="Show it on the board">${esc(it.spec)}</span>`
+      : `<span class="jspec miss" title="${esc(it.missing === "spec" ? "No spec called " + it.spec
+        : it.missing === "ambiguous" ? "Matches more than one item in " + it.spec + "/tasks.md — quote more of its text"
+        : "Not found in " + it.spec + "/tasks.md — renamed or removed?")}">${esc(it.spec)} ?</span>`;
+    const drift = it.drift ? `<span class="jdrift" title="The job says ${COL_LABEL[it.state].toLowerCase()}; tasks.md says ${COL_LABEL[it.drift].toLowerCase()}">tasks.md: ${COL_LABEL[it.drift].toLowerCase()}</span>` : "";
+    return `<li class="ji ${it.state}" value="${it.n}"><span class="jg">${g}</span>${inlineCode(it.text)}${where}${drift}</li>`;
+  }
+
+  function featureGrid(M, canMove) {
+    if (!M.groups.length) return `<div class="empty-tab">${S.bOpts.activeOnly ? "Nothing is in progress right now."
+      : S.q ? `Nothing matches "${esc(S.q)}".` : "No specs with tasks yet."}</div>`;
+    let h = `<div class="bd"><div class="bdi">`;
+    M.groups.forEach(g => {
+      h += `<div class="br room"><div class="lab">${esc(g.title)}</div>${COLS.map(c => `<div class="ch ${c}">${COL_LABEL[c]}</div>`).join("")}</div>`;
+      g.rows.forEach(r => { h += specRows(r, M, canMove); });
+    });
+    return h + `</div></div>`;
+  }
+
+  function specRows(r, M, canMove) {
+    const id = r.id, n = r.n, has = r.secs.length > 0;
+    const found = !!M.q && r.hits > 0;
+    const sk = "s:" + id, open = has && (found || bOpen(sk, r.count.doing > 0));
+    const over = r.count.doing > S.bOpts.wip;
+    const here = M.jobs.filter(j => j.live && j.items.some(it => it.link && it.link.spec === id));
+    let h = `<div class="br spec${r.active ? " act" : ""}" id="b-${esc(id)}">
+      <div class="lab"${has ? ` data-act="b-tog" data-key="${esc(sk)}" data-open="${open ? 1 : 0}" tabindex="0" role="button" aria-expanded="${open}"` : ""}>
+        <span class="car">${has ? (open ? "▼" : "▶") : ""}</span>
+        <span class="t" title="${esc(id)}">${esc(n.title || id)}</span>
+        ${here.map(j => `<span class="jbadge" style="--jc:${j.color}" title="${esc(j.tag + " · " + j.title)}">${esc(j.tag)}</span>`).join("")}
+        ${n._new ? `<span class="tg" title="Has a tasks.md but isn't in FEATURE_TREE.json yet — run /feature-tree">new</span>` : ""}
+        <span class="open" data-act="pick" data-id="${esc(id)}" title="Open this spec">↗</span>
+      </div>${COLS.map(c => {
+        if (!has) return `<div class="num">${r.fallback === c ? `<span class="stc" title="No task list — placed by its status">${esc(n.status || "planned")}</span>` : ""}</div>`;
+        const v = r.count[c], hot = c === "doing" && over;
+        return `<div class="num${v ? "" : " z"}${hot ? " over" : ""}"${hot ? ` title="${v} in progress — over the WIP limit of ${S.bOpts.wip}"` : ""}>${v || "·"}${hot ? " ⚠" : ""}</div>`;
+      }).join("")}
+    </div>`;
+    if (!open) return h;
+    if (r.secs.length === 1) return h + cardRow(r, 0, M, canMove);
+    r.secs.forEach((s, si) => {
+      if (found && !s.cards.some(x => x.hit)) return;      // searching: only the sections holding matches
+      const k = "c:" + id + ":" + s.path, o2 = found || bOpen(k, s.count.doing > 0);
+      h += `<div class="br bsec">
+        <div class="lab" data-act="b-tog" data-key="${esc(k)}" data-open="${o2 ? 1 : 0}" tabindex="0" role="button" aria-expanded="${o2}" title="${esc(s.path)}">
+          <span class="car">${o2 ? "▼" : "▶"}</span><span class="st">${esc(s.title || "(before the first heading)")}</span></div>${
+        COLS.map(c => `<div class="num${s.count[c] ? "" : " z"}">${s.count[c] || "·"}</div>`).join("")}
+      </div>`;
+      if (o2) h += cardRow(r, si, M, canMove);
+    });
+    return h;
+  }
+
+  function cardRow(r, si, M, canMove) {
+    const s = r.secs[si];
+    return `<div class="br cards"><div></div>${COLS.map(c => {
+      const found = !!M.q && r.hits > 0;
+      const ks = s.cards.filter(k => k.state === c && (!found || k.hit));
+      const inner = c === "done" && !S.bOpts.showDone && !found && ks.length
+        ? `<button class="dpill" data-act="b-opt" data-k="showDone" title="Show done cards">✓ ${ks.length} done</button>`
+        : ks.map(k => card(k, M, canMove)).join("");
+      return `<div class="kcell" data-drop="${esc(r.id)}|${si}|${c}">${inner}</div>`;
+    }).join("")}</div>`;
+  }
+
+  function card(k, M, canMove) {
+    const mv = canMove && k.box, i = COLS.indexOf(k.state), cl = M.claims.get(k) || [];
+    const badges = cl.map(x => `<span class="jbadge" style="--jc:${x.job.color}" title="${esc(x.job.tag + " · item " + x.item.n + " of “" + x.job.title + "”" + (x.job.thread ? " — " + x.job.thread : ""))}">${esc(x.job.tag)}·${x.item.n}</span>`).join("");
+    const tip = k.full + (k.box ? "" : "\n— a note under ## " + (k.state === "doing" ? "Doing" : "Next") + ", not a checkbox; edit it in tasks.md")
+      + (k.orphan ? "\n— in progress, but no active job claims it" : "")
+      + (cl.length > 1 ? "\n— claimed by " + cl.length + " jobs at once" : "");
+    return `<div class="kc${k.box ? "" : " free"}${k.sub ? " sub" : ""}${cl.length > 1 ? " clash" : ""}${k.orphan ? " orphan" : ""}" data-state="${k.state}"${
+      mv ? ` draggable="true" tabindex="0" data-spec="${esc(k.spec)}" data-sec="${k.si}" data-line="${k.line}"` : ""} title="${esc(tip)}">
+      <span class="kt">${badges ? `<span class="kb">${badges}</span>` : ""}${inlineCode(k.text)}</span>${
+      mv ? `<span class="mv">${i > 0 ? `<button data-act="b-mv" data-d="-1" title="Move left (←)" aria-label="Move left">◀</button>` : ""}${
+        i < 2 ? `<button data-act="b-mv" data-d="1" title="Move right (→)" aria-label="Move right">▶</button>` : ""}</span>` : ""}
+    </div>`;
+  }
+
+  function listView() {
     const q = S.q.trim().toLowerCase();
     const match = n => !q || n.id.includes(q) || (n.title || "").toLowerCase().includes(q)
       || (n.summary || "").toLowerCase().includes(q) || (n.room || "").includes(q);
@@ -521,8 +1112,7 @@
     const rest = nodes().filter(n => !seen.has(n.id) && !(roomsList().some(r => r.id === n.room)) && match(n));
     if (rest.length) grouped.push({ title: "ungrouped", ns: rest });
     const total = grouped.reduce((a, g) => a + g.ns.length, 0);
-    return `<input class="search" id="q" placeholder="Search ${nodes().length} nodes…" value="${esc(S.q)}" data-act="q">
-      ${total ? grouped.map(g => `<div class="rgrp"><div class="rgh">${esc(g.title)}</div>${g.ns.map(n => `
+    return `${total ? grouped.map(g => `<div class="rgrp"><div class="rgh">${esc(g.title)}</div>${g.ns.map(n => `
         <div class="nrow" data-act="pick" data-id="${esc(n.id)}">
           <span class="ki">${KIND_ICON[n.kind] || "·"}</span>
           <span class="cd dot" style="background:${ST_COLOR[n.status] || "var(--dim)"};flex:none"></span>
@@ -566,7 +1156,8 @@
     }
     const n = cur();
     const proj = (tree().project || (tree().framework && tree().framework.project) || "").trim();
-    return `<div class="drawer${S.editing ? " wide" : ""}${STANDALONE ? " solo" : ""}">
+    const boardOn = !S.editing && S.tab === "all" && S.view === "board";
+    return `<div class="drawer${S.editing || boardOn ? " wide" : ""}${boardOn ? " board" : ""}${STANDALONE ? " solo" : ""}">
       <div class="hd"><span>⌂</span><span class="ttl">${STANDALONE ? "Specs" : "Scaffold"}</span>
         ${STANDALONE
           ? `<span class="route mono" title="every spec in this project">${esc(proj || "")}${proj ? " · " : ""}${nodes().length} nodes</span>`
@@ -612,13 +1203,22 @@
       const q = root.querySelector("#q");
       if (q) { q.focus(); q.setSelectionRange(q.value.length, q.value.length); }
     }
+    if (S.focusCard) {                        // a moved card keeps keyboard focus in its new column
+      const [sp, ln, si] = S.focusCard.split("|");
+      S.focusCard = null;
+      const el = root.querySelector('.kc[data-spec="' + CSS.escape(sp) + '"][data-line="' + CSS.escape(ln) + '"]')
+        // moved into Done while done cards are hidden: land on that section's "✓ N done" instead
+        || (si !== "" && root.querySelector('.kcell[data-drop="' + CSS.escape(sp + "|" + si + "|done") + '"] .dpill'));
+      if (el) el.focus();
+    }
   }
 
   /* ---------------- events ---------------- */
   function persist() {
-    localStorage.setItem(LS_OPEN, S.open ? "1" : "0");
-    localStorage.setItem(LS_TAB, S.tab);
-    localStorage.setItem(LS_FS, String(S.fs));
+    LS.setItem(LS_OPEN, S.open ? "1" : "0");
+    LS.setItem(LS_TAB, S.tab);
+    LS.setItem(LS_FS, String(S.fs));
+    LS.setItem(LS_VIEW, S.view);
   }
 
   function copyText(t, msg) {
@@ -686,6 +1286,26 @@
       if (note) queueReq("note", note);
     }
     else if (act === "req-del") removeReq(el.dataset.id);
+    else if (act === "b-view") { S.view = el.dataset.v === "list" ? "list" : "board"; persist(); if (S.view === "board") loadBoard(true); render(); }
+    else if (act === "b-tog") { S.bOpen[el.dataset.key] = el.dataset.open !== "1"; saveBOpen(); render(); }
+    else if (act === "b-opt") { const k = el.dataset.k; S.bOpts[k] = !S.bOpts[k]; saveBOpts(); render(); }
+    else if (act === "b-wip") { S.bOpts.wip = Math.max(1, Math.min(99, (+S.bOpts.wip || 3) + (+el.dataset.d))); saveBOpts(); render(); }
+    else if (act === "b-all") setAll(el.dataset.v === "1");
+    else if (act === "b-reload") loadBoard(true);
+    else if (act === "b-go") goSpec(el.dataset.id);
+    else if (act === "b-mv") {
+      const kc = e.composedPath().find(x => x && x.classList && x.classList.contains("kc"));
+      if (kc) nudge(kc, +el.dataset.d);
+    }
+  }
+
+  /* drag a card between columns of its own section — the only move that's one character */
+  function dropCell(e) {
+    if (!S.drag) return null;
+    const cell = e.composedPath().find(x => x && x.classList && x.classList.contains("kcell"));
+    if (!cell) return null;
+    const [id, si, st] = cell.dataset.drop.split("|");
+    return id === S.drag.spec && si === S.drag.sec && st !== S.drag.state ? cell : null;
   }
 
   function onInput(e) {
@@ -732,6 +1352,49 @@
       const el = e.composedPath()[0];
       if (el && el.id === "md") sync();
     }, true);
+    root.addEventListener("keydown", e => {   // Enter / Space work on every focusable board control
+      const el = e.composedPath()[0];
+      if ((e.key === "Enter" || e.key === " ") && el && el.dataset && el.dataset.act && el.getAttribute("role")) {
+        e.preventDefault(); el.click();
+      }
+    });
+    root.addEventListener("keydown", e => {   // ← → move a focused card: the keyboard twin of a drag
+      const el = e.composedPath()[0];
+      if (!el || !el.classList || !el.classList.contains("kc") || !el.dataset.line) return;
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); nudge(el, e.key === "ArrowLeft" ? -1 : 1); }
+    });
+    root.addEventListener("dragstart", e => {
+      const el = e.composedPath()[0];
+      if (!el || !el.classList || !el.classList.contains("kc") || !el.dataset.line) return;
+      S.drag = { spec: el.dataset.spec, sec: el.dataset.sec, line: +el.dataset.line, state: el.dataset.state };
+      e.dataTransfer.effectAllowed = "move";
+      try { e.dataTransfer.setData("text/plain", el.textContent.trim()); } catch (x) { /* some browsers refuse */ }
+      el.classList.add("lift");
+    });
+    root.addEventListener("dragover", e => {
+      const cell = dropCell(e);
+      if (!cell) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      root.querySelectorAll(".kcell.over").forEach(x => { if (x !== cell) x.classList.remove("over"); });
+      cell.classList.add("over");
+    });
+    root.addEventListener("drop", e => {
+      const cell = dropCell(e);
+      if (!cell) return;
+      e.preventDefault();
+      const d = S.drag;
+      S.drag = null;
+      moveCard(d.spec, d.line, cell.dataset.drop.split("|")[2]);
+    });
+    root.addEventListener("dragend", () => {
+      S.drag = null;
+      root.querySelectorAll(".over, .lift").forEach(x => x.classList.remove("over", "lift"));
+    });
+    // compute on read: coming back to the tab re-reads the board, so it's never stale
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && S.open && S.tab === "all" && S.view === "board" && S.tasks !== undefined) loadBoard(true);
+    });
     window.addEventListener("keydown", e => {
       if (e.key === "Escape" && S.open && !STANDALONE) {
         if (S.editing && !leaveEdit()) return;
@@ -752,7 +1415,8 @@
     mount();
     render();
     // internal hook for tests/debugging — not a public API
-    window.__AGENT0_SCAFFOLD_API = { S, render, matchNode, cur, refresh, docFromNode, parseDoc, hiDoc, sync };
+    window.__AGENT0_SCAFFOLD_API = { S, render, matchNode, cur, refresh, docFromNode, parseDoc, hiDoc, sync,
+      parseTasks, parseJob, linkJobItem, boardModel, loadBoard, moveCard, flipBox };
   }
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);

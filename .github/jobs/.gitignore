@@ -1,0 +1,6 @@
+# Job files are per-checkout working state: which thread is doing what, right now.
+# They stay out of git by default. To commit them (e.g. so a team can see each
+# other's jobs), delete the "*" line below — your edited copy is never overwritten.
+*
+!.gitignore
+!README.md

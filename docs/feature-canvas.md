@@ -212,6 +212,31 @@ A node that was `/cover`-ed has a `verification.md` but often no `requirements.m
 
 Web apps should still prefer the in-app Scaffold (`/install-scaffold`): it knows which route you're on and shows that node without being asked. `/specs` can't — you pick the node yourself. That's the whole difference.
 
+## The board and jobs
+
+The **All specs** tab opens on a **Board**: every feature as a row you can expand into its sections and then its items, in three columns — **Backlog**, **In progress**, **Done**. It reads each spec's `tasks.md` live, so there's nothing to regenerate:
+
+| In `tasks.md` | On the board |
+|---|---|
+| a spec | a feature row — collapsible |
+| a heading that directly groups checkboxes (`## Phase 1`, or `### Part A` under `## Tasks`) | a section — collapsible |
+| `- [ ]` / `- [~]` / `- [x]` | a card in Backlog / In progress / Done |
+| a bullet under `## Doing` / `## Next` | a dashed note card (no box, so it doesn't drag) |
+
+Move a card by dragging it within its section, or by focusing it and pressing ← →. Each move flips exactly one character in `tasks.md` — one byte, line endings and all — and only when the server runs with `CANVAS_EDIT=1`.
+
+**Jobs** sit above the features. A job is the plan one conversation thread is carrying out: a numbered list of items in the order it will finish them, kept in `.github/jobs/<id>.md` and written only by that thread. Each active job gets a card showing its thread, its progress, and what it's on now; expand it for the whole numbered plan. Items a job holds carry its badge on the board — `J2·3` is job 2, step 3 — so two threads running at once never leave you guessing which is doing what. Each thread also ends every reply with its job's status, so you can follow along from the conversation.
+
+The board flags what needs a look:
+
+- **WIP limit** — a feature with more items in progress than the limit (set it in the toolbar).
+- **No thread** — an item marked in progress that no active job claims: stale, or held by a thread that isn't using jobs. Dotted edge.
+- **Claimed twice** — two jobs on one item. Red edge.
+- **Out of step** — a job and `tasks.md` disagree about an item.
+- **Stale** — an active job untouched for a day: the thread probably stopped mid-job.
+
+The rules threads follow — one item in progress at a time, check before you claim, plan before you start, and the status block — are in `.github/instructions/jobs.instructions.md`.
+
 ## Why it stays in sync
 
 `/feature-tree` already runs automatically at the end of `/spec`, `/cover`, and `/verify`. Since

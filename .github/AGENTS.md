@@ -56,6 +56,7 @@ These files are project-level knowledge. Agent0 writes them to the **main tree**
 | Progress reports | `PROGRESS_REPORT.md` (repo root) |
 | Next-step plans | `NEXT_STEPS.md` (repo root) |
 | Feature tree (table of contents) | `FEATURE_TREE.md` (repo root) |
+| Jobs — one per conversation thread | `.github/jobs/{job-id}.md` (see `.github/instructions/jobs.instructions.md`) |
 | Themes | `.github/themes/{name}/THEME.md` and `.github/themes/.adopted` |
 | Responsive-design strategy | `.github/specs/_design/responsive-strategy.md` |
 | UI/UX review notes | `.github/specs/{feature}/ui-review-{timestamp}.md` (when produced) |

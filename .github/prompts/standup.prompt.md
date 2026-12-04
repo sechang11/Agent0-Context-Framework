@@ -32,6 +32,7 @@ Everything here is **deterministic and structural** — pure counting and graph 
    - If it exists but won't parse, say so plainly (`FEATURE_TREE.json is present but didn't parse — it may be mid-write; try /feature-tree to regenerate.`) and stop.
 3. Parse it. The fields you'll use: `nodes[]` (each with `id`, `title`, `status`, `room`, `dependsOn[]`, `verification`, `todo.{doing,next}`, `artifacts`), `bugs[]` (`title`, `status`, `node`), and optionally `rooms[]`, `stats`, `generated`.
 4. Also read `${MAIN_TREE}/.github/scaffolding/requests.json` if it exists — the queue the in-app **Scaffold** overlay writes (see `.github/skills/scaffolding/SKILL.md`). Entries: `{ id, ts, action, node, route, note }`. Missing or empty → skip the Scaffold section entirely.
+5. Also read every `${MAIN_TREE}/.github/jobs/*.md` except `README.md` — one file per job, each the numbered plan of one conversation thread (format in `.github/instructions/jobs.instructions.md`). Frontmatter gives `title`, `thread`, `status`, `started`; the body is `N. [x|~| ] {spec › }item` lines. Note each file's modified time. No folder or no files → skip the Jobs section entirely.
 
 **Field realities** (so the digest stays correct on real data — most nodes are lightweight stubs):
 - `status` ∈ `planned | in-progress | built | verified`. **`built` ≠ `verified`** — built means shipped without a verification contract.
@@ -52,6 +53,7 @@ Let `N` = `nodes[]`, and `by` = a map from `id` → node.
 
 **Sections (compute each; preserve original JSON node order unless a sort is stated):**
 
+0. **Jobs** — what each thread is doing. One line per job with `status: active` (then `paused`), ordered by `started`: `"{title} — {done} of {total} · {thread} · {age since modified}"`, followed by its current item: the `[~]` one, else the first `[ ]`, as `"   now: {n}. {item}"`. Flag a job untouched for over a day as **stale** (the thread may have died mid-job) and a job with more than one `[~]` as **2 in progress** (a thread works one item at a time). Then one line: `"{n} finished"` for `done` jobs. Finally, once at least one job is active: count the `[~]` checkboxes across every spec's `tasks.md` that **no** active job's items point at — `"{n} items in progress with no thread"` — those are stale marks or a thread that isn't using jobs.
 1. **In progress** — `inProg` = `active` where `status === 'in-progress'`. Header count = `inProg.length`. The list is `inProg` (cap 6) followed by **doing todos gathered over ALL nodes** `N` (not just active): for every node, each string in `todo.doing` becomes an item `"{doing string} — {that node's title}"` (cap 5).
 2. **Ready to pick up** — `unblocked` = `active` where: `status !== 'verified'` **AND** `dependsOn` is non-empty **AND** every id in `dependsOn` passes `verOrBuilt`. (A node with no deps is *not* listed here — it has nothing that just unblocked it.) Header count = `unblocked.length`. List is `unblocked` (cap 6), each shown as `"{title} ({status})"`, followed by **next todos gathered over the `active` set**: each string in `todo.next` becomes `"{next string} — {node title}"` (cap 5). Caption: *Active features whose dependencies are all built or verified — nothing's blocking them.*
 3. **Needs attention** — concatenate, in this order: (a) open bugs = `bugs` where `status === 'open'`, then (b) failing nodes = `N` where `verification` is present AND (any checkpoint has `state === 'fail'` OR `verification.statusRaw` is `failing` or `partial`). Header count = the full combined length; **show the first 8**. Bug item: `"Bug · {bug.title}"`, and if `bug.node` is set, append `" — {node title} · {blast(bug.node)} depend on it"`. Failing item: `"Failing checks · {title} ({blast(id)} depend on it)"`.
@@ -71,6 +73,12 @@ Use this shape:
 ```
 ═══ Project pulse — {repo/project name} ═══
 {generated} · {total} nodes · {room count} rooms{ · scoped to {room} if room mode}
+
+▶ Jobs ({active count} active)        ← omit entirely if there are no job files
+  • Find the cursor, then point by absolute HID — 2 of 4 · naughty-bhabha · 12m ago
+       now: 3. 2.1 boot.py absolute-pointer descriptor
+  • Firmware safety gate — 0 of 2 · wizardly-payne · 2d ago  stale
+  3 finished · 16 items in progress with no thread
 
 ▶ In progress ({inProg count})
   • {node title}
